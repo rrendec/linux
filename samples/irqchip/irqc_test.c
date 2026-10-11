@@ -300,20 +300,16 @@ static const struct irq_domain_ops imux_ops = {
 	.xlate = irq_domain_xlate_onecell,
 };
 
-static void imux_irq_dispatch(struct irq_desc *desc)
+static irqreturn_t imux_irq_dispatch(int irq, void *data)
 {
-	struct irq_chip *chip = irq_desc_get_chip(desc);
-	struct irq_domain *domain;
+	struct irq_domain *domain = data;
 	unsigned int hwirq;
-
-	chained_irq_enter(chip, desc);
 
 	if (!imux_pending_hwirq) {
 		pr_err("imux spurious interrupt\n");
-		goto out;
+		return IRQ_NONE;
 	}
 
-	domain = irq_desc_get_handler_data(desc);
 	for_each_set_bit(hwirq, &imux_pending_hwirq, NUM_MAPPED_IRQS_IMUX) {
 #if IS_ENABLED(CONFIG_SAMPLE_IRQCHIP_REDIR)
 		generic_handle_demux_domain_irq(domain, hwirq);
@@ -323,8 +319,7 @@ static void imux_irq_dispatch(struct irq_desc *desc)
 		clear_bit(hwirq, &imux_pending_hwirq);
 	}
 
-out:
-	chained_irq_exit(chip, desc);
+	return IRQ_HANDLED;
 }
 
 
@@ -476,7 +471,12 @@ static int __init testirq_init(void)
 		goto out_free_imux_fwnode;
 	}
 
-	irq_set_chained_handler_and_data(imux_parent_irq, imux_irq_dispatch, imux_irqd);
+	ret = request_irq(imux_parent_irq, imux_irq_dispatch, IRQF_NO_THREAD,
+			  "imux", imux_irqd);
+	if (ret) {
+		pr_err("request_irq(imux) failed\n");
+		goto out_domain_remove;
+	}
 
 	/*
 	 * From this point on, this is what a consumer of the GPIO chip would do
@@ -539,6 +539,7 @@ out_dispose_and_free:
 		irq_dispose_mapping(mapped_virq[j]);
 		free_irq(mapped_virq[j], &dummydev[j]);
 	}
+out_domain_remove:
 	irq_domain_remove(imux_irqd);
 out_free_imux_fwnode:
 	irq_domain_free_fwnode(imux_fwnode);
