@@ -270,16 +270,35 @@ static const struct irq_domain_ops hier_ops = {
 	.translate = irq_domain_translate_onecell,
 };
 
+static void imux_mask(struct irq_data *data)
+{
+	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
+}
+
+static void imux_unmask(struct irq_data *data)
+{
+	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
+}
+
+static void imux_ack(struct irq_data *data)
+{
+	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
+}
+
 /*
  * This function is needed in case another IRQ handler is chained below this
  * irq_chip. See the note above for root_eoi().
  */
 static void imux_eoi(struct irq_data *data)
 {
+	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
 }
 
 static struct irq_chip imux_chip = {
 	.name = "TEST-IMUX-IC",
+	.irq_mask = imux_mask,
+	.irq_unmask = imux_unmask,
+	.irq_ack = imux_ack,
 	.irq_eoi = imux_eoi,
 #if IS_ENABLED(CONFIG_SAMPLE_IRQCHIP_REDIR)
 	.irq_set_affinity = irq_chip_redirect_set_affinity,
