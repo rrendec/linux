@@ -623,10 +623,16 @@ static int call_driver_probe(struct device *dev, const struct device_driver *drv
 {
 	int ret = 0;
 
+	pr_info(">>> PROBE START: dev='%s' drv='%s' PID=%d task=%px\n",
+            dev_name(dev), drv ? drv->name : "none", current->pid, current);
+
 	if (dev->bus->probe)
 		ret = dev->bus->probe(dev);
 	else if (drv->probe)
 		ret = drv->probe(dev);
+
+	pr_info("<<< PROBE END:   dev='%s' drv='%s' ret=%d\n",
+            dev_name(dev), drv ? drv->name : "none", ret);
 
 	switch (ret) {
 	case 0:
