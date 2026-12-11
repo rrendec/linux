@@ -569,8 +569,10 @@ int dw_pcie_prog_outbound_atu(struct dw_pcie *pci,
 	if (upper_32_bits(limit_addr) > upper_32_bits(parent_bus_addr) &&
 	    dw_pcie_ver_is_ge(pci, 460A))
 		val |= ATU_INCREASE_REGION_SIZE;
+#if 0
 	if (!dw_pcie_ver_is_ge(pci, 510A))
 		val = dw_pcie_enable_ecrc(val);
+#endif
 	dw_pcie_writel_atu_ob(pci, atu->index, ATU_REGION_CTRL1, val);
 
 	val = ATU_ENABLE | atu->ctrl2;
