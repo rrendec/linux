@@ -1,0 +1,49 @@
+config SAMPLE_IRQCHIP
+	bool "Test IRQ chip drivers"
+	depends on IRQ_DOMAIN_HIERARCHY
+	help
+	  These drivers demonstrate the implementation of multiple IRQ chip
+	  types (root, hierarchical, multiplexing). They serve as reference
+	  implementations for IRQ chip driver development, showcasing different
+	  domain management patterns and interrupt routing mechanisms. They can
+	  also simulate interrupt handling with CPU affinity through sysfs
+	  parameters.
+
+	  This option serves two purposes:
+	  1. It enables the main irqc_test driver, which can only be compiled as
+             built-in and implements a root IRQ chip similar to the LAPIC or GIC.
+	  2. It gates the rest of the test IRQ chip drivers.
+
+if SAMPLE_IRQCHIP
+config SAMPLE_IRQCHIP_HIER
+	tristate "Hierarchical IRQ chip and domain sitting on top of root"
+	default m
+	help
+	  TODO
+
+config SAMPLE_IRQCHIP_IMUX
+	tristate "Multiplexing IRQ chip and domain sitting on top of root"
+	default m
+	help
+	  TODO
+
+if SAMPLE_IRQCHIP_IMUX
+config SAMPLE_IRQCHIP_REDIR
+	bool "Enable interrupt redirection support"
+	depends on SMP
+	default y
+	help
+	  Interrupt redirection allows the affinity of demultiplexed IRQs to be
+	  controlled by redirecting them to a different CPU. This is not done by
+	  default for any demultiplexing IRQ chip, and requires an explicit
+	  opt-in at the code level. This option controls whether redirection
+	  support is enabled for the "imux" IRQ chip in the sample driver.
+endif # SAMPLE_IRQCHIP_IMUX
+
+config SAMPLE_IRQCHIP_CONSUMER
+	tristate "Consumer driver that requests IRQs at the leaf level"
+	default m
+	help
+	  TODO
+
+endif # SAMPLE_IRQCHIP

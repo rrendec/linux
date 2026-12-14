@@ -48,7 +48,6 @@
  * the affinity mask contains multiple CPUs, the interrupt always runs on the
  * first CPU in the mask.
  */
-#define pr_fmt(fmt) "irqc_test: " fmt
 
 #include <linux/module.h>
 #include <linux/irq.h>
@@ -57,27 +56,62 @@
 #include <linux/irqchip/chained_irq.h>
 #include <linux/cpuhplock.h>
 
-/* Number of IRQs in the root IRQ domain */
-#define NUM_TOTAL_IRQS_ROOT	4
+#include "irqc_test.h"
 
-/* Number of IRQs in the hierarchical IRQ domain */
-#define NUM_MAPPED_IRQS_HIER	2
-#define NUM_TOTAL_IRQS_HIER	8
+static struct irq_domain *root_domain;
+static LIST_HEAD(fwnode_map_head);
+static DEFINE_MUTEX(fwnode_map_lock);
+static trigger_notify_cb_t trigger_notify_cb;
+static DEFINE_MUTEX(trigger_notify_lock);
 
-/* Number of IRQs in the multiplexer IRQ domain */
-#define NUM_MAPPED_IRQS_IMUX	2
-#define NUM_TOTAL_IRQS_IMUX	8
+struct fwnode_map_entry {
+	struct list_head lh;
+	char name[16];
+	struct fwnode_handle *fwnode;
+};
 
-/* Total number of mapped IRQs */
-#define NUM_MAPPED_IRQS (NUM_MAPPED_IRQS_HIER + NUM_MAPPED_IRQS_IMUX)
+struct fwnode_handle *fwnode_map_get(const char *name)
+{
+	struct fwnode_map_entry *entry;
 
-static struct irq_domain *root_irqd;
-static struct irq_domain *hier_irqd;
-static struct irq_domain *imux_irqd;
-static int mapped_virq[NUM_MAPPED_IRQS];
-static int dummydev[NUM_MAPPED_IRQS];
-static int imux_parent_irq;
-static unsigned long imux_pending_hwirq;
+	guard(mutex)(&fwnode_map_lock);
+
+	list_for_each_entry(entry, &fwnode_map_head, lh)
+		if (strcmp(entry->name, name) == 0)
+			return entry->fwnode;
+
+	return NULL;
+}
+EXPORT_SYMBOL_FOR_MODULES(fwnode_map_get, "irqc_test_*");
+
+void fwnode_map_set(const char *name, struct fwnode_handle *fwnode)
+{
+	struct fwnode_map_entry *entry;
+
+	guard(mutex)(&fwnode_map_lock);
+
+	list_for_each_entry(entry, &fwnode_map_head, lh)
+		if (strcmp(entry->name, name) == 0) {
+			if (fwnode)
+				entry->fwnode = fwnode;
+			else {
+				list_del(&entry->lh);
+				kfree(entry);
+			}
+			return;
+		}
+
+	if (!fwnode)
+		return;
+
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (entry) {
+		strscpy(entry->name, name, sizeof(entry->name));
+		entry->fwnode = fwnode;
+		list_add(&entry->lh, &fwnode_map_head);
+	}
+}
+EXPORT_SYMBOL_FOR_MODULES(fwnode_map_set, "irqc_test_*");
 
 /*
  * In case CONFIG_GENERIC_PENDING_IRQ is enabled, we rely on this callback to
@@ -188,175 +222,19 @@ static const struct irq_domain_ops root_ops = {
 	.translate = irq_domain_translate_onecell,
 };
 
-/*
- * Since hierarchical interrupts are mapped 1:1 in all domains along the path,
- * CPU affinity is not shared with other interrupts. Use the parent handlers to
- * set the affinity in the root domain.
- */
-static const struct irq_chip hier_chip = {
-	.name = "TEST-HIER-IC",
-	.irq_ack = irq_chip_ack_parent,
-	.irq_set_affinity = irq_chip_set_affinity_parent,
-};
-
-/*
- * For a GPIO IRQ chip, this is gpiochip_hierarchy_irq_domain_alloc(), and the
- * ops pointer is set in gpiochip_hierarchy_setup_domain_ops(), called from
- * gpiochip_hierarchy_add_domain(). See full stack sample below in testirq_init().
- *
- * This function is called indirectly by irq_create_fwspec_mapping() through
- * irq_domain_alloc_irqs_locked().
- *
- * How to search for other examples:
- *   grep -rn '\.alloc\>' drivers/gpio/
- *   grep -rn '\<irq_domain_alloc_irqs_parent\>' drivers/irqchip/
- */
-static int hier_alloc(struct irq_domain *irqd, unsigned int virq,
-		      unsigned int nr_irqs, void *data)
+void set_trigger_notify_cb(trigger_notify_cb_t cb)
 {
-	struct irq_fwspec *fwspec = data;
-	struct irq_fwspec parent_fwspec = {
-		.fwnode = irqd->parent->fwnode,
-		.param_count = 1,
-	};
-	irq_hw_number_t hwirq;
-	unsigned int type;
-	int ret, i;
-
-	pr_info("[%s] virq = %u, nr_irqs = %u\n", irqd->name, virq, nr_irqs);
-
-	ret = irq_domain_translate_onecell(irqd, fwspec, &hwirq, &type);
-	if (ret)
-		return ret;
-
-	for (i = 0; i < nr_irqs; i++) {
-		struct irq_data *d = irq_get_irq_data(virq + i);
-
-		pr_info("\tvirq = %u, data = %pS, parent = %pS\n",
-			virq + i, d, d->parent_data);
-		irq_domain_set_hwirq_and_chip(irqd, virq + i, hwirq + i,
-					      &hier_chip, NULL);
-	}
-
-	/*
-	 * We're not done yet, we still need to allocate interrupts in the
-	 * parent domain. If we just "return 0" at this point, the upstream
-	 * call to irq_create_fwspec_mapping() fails with -EINVAL.
-	 *
-	 * By now, the framework has already allocated a struct irq_data for
-	 * each virq, for both our domain (hier) and the parent domain (root).
-	 * So, irq_get_irq_data(virq) and irq_get_irq_data(virq)->parent_data
-	 * are both non-null. The problem is that parent_data->chip is NULL,
-	 * and this fails the sanity checks in irq_domain_trim_hierarchy()
-	 * (called from irq_domain_alloc_irqs_locked()).
-	 */
-
-	parent_fwspec.param[0] = hwirq;
-
-	return irq_domain_alloc_irqs_parent(irqd, virq, nr_irqs, &parent_fwspec);
+	guard(mutex)(&trigger_notify_lock);
+	trigger_notify_cb = cb;
 }
-
-/*
- * For a GPIO IRQ chip, the .free and .translate methods may be overridden by
- * the driver and defaults are provided in gpiochip_hierarchy_setup_domain_ops(),
- * gpiochip_hierarchy_add_domain(). See full stack example below in testirq_init().
- *
- * In the drivers/pinctrl/qcom/pinctrl-spmi-gpio.c driver, the .translate method
- * is overridden in pmic_gpio_probe(), by setting child_irq_domain_ops.translate.
- */
-static const struct irq_domain_ops hier_ops = {
-	.alloc = hier_alloc,
-	.free = irq_domain_free_irqs_common,
-	.translate = irq_domain_translate_onecell,
-};
-
-static void imux_mask(struct irq_data *data)
-{
-	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
-}
-
-static void imux_unmask(struct irq_data *data)
-{
-	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
-}
-
-static void imux_ack(struct irq_data *data)
-{
-	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
-}
-
-/*
- * This function is needed in case another IRQ handler is chained below this
- * irq_chip. See the note above for root_eoi().
- */
-static void imux_eoi(struct irq_data *data)
-{
-	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
-}
-
-static struct irq_chip imux_chip = {
-	.name = "TEST-IMUX-IC",
-	.irq_mask = imux_mask,
-	.irq_unmask = imux_unmask,
-	.irq_ack = imux_ack,
-	.irq_eoi = imux_eoi,
-#if IS_ENABLED(CONFIG_SAMPLE_IRQCHIP_REDIR)
-	.irq_set_affinity = irq_chip_redirect_set_affinity,
-#endif
-};
-
-static int imux_map(struct irq_domain *irqd, unsigned int virq, irq_hw_number_t hwirq)
-{
-	pr_info("[%s] virq = %u, hwirq = %lu\n", irqd->name, virq, hwirq);
-	irq_set_chip_data(virq, irqd->host_data);
-	irq_set_chip_and_handler(virq, &imux_chip, handle_level_irq);
-
-	return 0;
-}
-
-static const struct irq_domain_ops imux_ops = {
-	.map = imux_map,
-	.xlate = irq_domain_xlate_onecell,
-};
-
-static irqreturn_t imux_irq_dispatch(int irq, void *data)
-{
-	struct irq_domain *domain = data;
-	unsigned int hwirq;
-
-	if (!imux_pending_hwirq) {
-		pr_err("imux spurious interrupt\n");
-		return IRQ_NONE;
-	}
-
-	for_each_set_bit(hwirq, &imux_pending_hwirq, NUM_MAPPED_IRQS_IMUX) {
-#if IS_ENABLED(CONFIG_SAMPLE_IRQCHIP_REDIR)
-		generic_handle_demux_domain_irq(domain, hwirq);
-#else
-		generic_handle_domain_irq(domain, hwirq);
-#endif
-		clear_bit(hwirq, &imux_pending_hwirq);
-	}
-
-	return IRQ_HANDLED;
-}
-
-
-static irqreturn_t consum_hdlr(int irq, void *data)
-{
-	struct irq_data *d = irq_get_irq_data(irq);
-
-	pr_info("IRQ handler: virq %u (hwirq %lu on chip %s)\n",
-		d->irq, d->hwirq, d->chip->name);
-	return IRQ_HANDLED;
-}
+EXPORT_SYMBOL_FOR_MODULES(set_trigger_notify_cb, "irqc_test_*");
 
 static long trigger_irq(void *arg)
 {
 	unsigned long hwirq = (unsigned long)arg;
 
 	pr_info("trigger hwirq %lu on cpu %u\n", hwirq, smp_processor_id());
-	generic_handle_domain_irq_safe(root_irqd, hwirq);
+	generic_handle_domain_irq_safe(root_domain, hwirq);
 
 	return 0;
 }
@@ -372,13 +250,12 @@ static int trigger_set(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 
-	data = irq_domain_get_irq_data(imux_irqd, virq);
-	if (data) {
-		set_bit(data->hwirq, &imux_pending_hwirq);
-		virq = imux_parent_irq;
+	scoped_guard(mutex, &trigger_notify_lock) {
+		if (trigger_notify_cb)
+			trigger_notify_cb(&virq);
 	}
 
-	data = irq_domain_get_irq_data(root_irqd, virq);
+	data = irq_domain_get_irq_data(root_domain, virq);
 	if (!data)
 		return -ENOENT;
 
@@ -410,193 +287,40 @@ static int trigger_set(const char *val, const struct kernel_param *kp)
 
 static const struct kernel_param_ops trigger_ops = { .set = trigger_set };
 
-
-/*
- * Dummy fwnode structures for each IRQ chip. We need them for irq_create_fwspec_mapping()
- * below, because otherwise it can't look up the IRQ domain.
- *
- * The function that looks up the IRQ domain by the fwspec is irq_find_matching_fwspec().
- * As a last resort, it compares the pointers to struct fwnode_handle.
- */
-static struct fwnode_handle *root_fwnode;
-static struct fwnode_handle *hier_fwnode;
-static struct fwnode_handle *imux_fwnode;
-
 static int __init testirq_init(void)
 {
-	struct irq_fwspec fwspec = {.param_count = 1};
-	unsigned int i, j;
-	int ret = -EINVAL;
+	/*
+	 * We need the handle for irq_create_fwspec_mapping(), because otherwise
+	 * it can't look up the IRQ domain.
+	 *
+	 * The function that looks up the IRQ domain by the fwspec is
+	 * irq_find_matching_fwspec(). As a last resort, it compares the pointers
+	 * to struct fwnode_handle.
+	 */
+	struct fwnode_handle *fwnode;
 
-	root_fwnode = irq_domain_alloc_named_fwnode("testirq-root");
-	if (!root_fwnode) {
+	fwnode = irq_domain_alloc_named_fwnode("testirq-root");
+	if (!fwnode) {
 		pr_err("irq_domain_alloc_named_fwnode(root) failed\n");
-		return ret;
+		return -EINVAL;
 	}
 
-	root_irqd = irq_domain_create_linear(root_fwnode, NUM_TOTAL_IRQS_ROOT,
-					     &root_ops, NULL);
-	if (!root_irqd) {
+	root_domain = irq_domain_create_linear(fwnode, NUM_TOTAL_IRQS_ROOT, &root_ops, NULL);
+	if (!root_domain) {
 		pr_err("irq_domain_add_simple(root) failed\n");
-		goto out_free_root_fwnode;
+		irq_domain_free_fwnode(fwnode);
+		return -EINVAL;
 	}
 
-	hier_fwnode = irq_domain_alloc_named_fwnode("testirq-hier");
-	if (!hier_fwnode) {
-		pr_err("irq_domain_alloc_named_fwnode(hier) failed\n");
-		goto out_root_domain_remove;
-	}
-
-	/*
-	 * For a GPIO IRQ chip, the domain hierarchy is created like so:
-	 * pmic_gpio_probe			drivers/pinctrl/qcom/pinctrl-spmi-gpio.c
-	 * gpiochip_add_data			include/linux/gpio/driver.h
-	 * gpiochip_add_data_with_key		drivers/gpio/gpiolib.c
-	 * gpiochip_add_irqchip			drivers/gpio/gpiolib.c
-	 * gpiochip_hierarchy_add_domain	drivers/gpio/gpiolib.c
-	 * irq_domain_create_hierarchy		kernel/irq/irqdomain.c
-	 */
-	hier_irqd = irq_domain_create_hierarchy(root_irqd, 0, NUM_TOTAL_IRQS_HIER,
-						hier_fwnode, &hier_ops, NULL);
-	if (!hier_irqd) {
-		pr_err("irq_domain_create_hierarchy(hier) failed\n");
-		goto out_free_hier_fwnode;
-	}
-
-	/*
-	 * Create an IRQ mapping in the parent (root) domain. Hierarchy domain
-	 * IRQs are mapped 1:1 in each domain along the chain. For that reason,
-	 * the first NUM_MAPPED_IRQS_HIER hwirqs in the root domain are used by
-	 * hierarchy IRQs, and the first available is NUM_MAPPED_IRQS_HIER.
-	 */
-	fwspec.fwnode = root_fwnode;
-	fwspec.param[0] = NUM_MAPPED_IRQS_HIER;
-	imux_parent_irq = irq_create_fwspec_mapping(&fwspec);
-	if (!imux_parent_irq) {
-		pr_err("irq_create_mapping(root) failed\n");
-		goto out_hier_domain_remove;
-	}
-
-	imux_fwnode = irq_domain_alloc_named_fwnode("testirq-imux");
-	if (!imux_fwnode) {
-		pr_err("irq_domain_alloc_named_fwnode(imux) failed\n");
-		goto out_remove_imux_mapping;
-	}
-
-	imux_irqd = irq_domain_create_linear(imux_fwnode, NUM_TOTAL_IRQS_IMUX,
-					     &imux_ops, NULL);
-	if (!imux_irqd) {
-		pr_err("irq_domain_add_simple(imux) failed\n");
-		goto out_free_imux_fwnode;
-	}
-
-	ret = request_irq(imux_parent_irq, imux_irq_dispatch, IRQF_NO_THREAD,
-			  "imux", imux_irqd);
-	if (ret) {
-		pr_err("request_irq(imux) failed\n");
-		goto out_domain_remove;
-	}
-
-	/*
-	 * From this point on, this is what a consumer of the GPIO chip would do
-	 * to set up an IRQ through the GPIO chip. If the GPIO chip doesn't
-	 * provide irqchip support, a consumer can still call gpiod_to_irq(),
-	 * which in turn calls (struct gpio_chip).to_irq(). By default, this is
-	 * set to gpiochip_to_irq() (in gpiochip_add_irqchip()).
-	 *
-	 * In gpiochip_to_irq(), either irq_create_fwspec_mapping() is called if
-	 * the IRQ domain is hierarchical, or irq_create_mapping() otherwise.
-	 *
-	 * When the GPIO chip provides irqchip support, the IRQ is mapped in the
-	 * device tree, and the consumer can call irq_create_of_mapping().
-	 * Internally, this still ends up calling irq_create_fwspec_mapping().
-	 */
-	for (i = 0; i < NUM_MAPPED_IRQS; i++) {
-		if (i < NUM_MAPPED_IRQS_HIER) {
-			/* map this IRQ to the "hier" chip */
-			fwspec.fwnode = hier_fwnode;
-			fwspec.param[0] = i; // HW IRQ# at the leaf level
-		} else {
-			/* map this IRQ to the "imux" chip */
-			fwspec.fwnode = imux_fwnode;
-			fwspec.param[0] = i - NUM_MAPPED_IRQS_HIER;
-		};
-
-		mapped_virq[i] = irq_create_fwspec_mapping(&fwspec);
-		if (!mapped_virq[i]) {
-			pr_err("irq_create_mapping(hier, %u) failed\n", i);
-			goto out_dispose_and_free;
-		}
-
-		pr_info("mapped consumer virq %d\n", mapped_virq[i]);
-
-		/*
-		 * Don't use the IRQF_SHARED flag because it would trigger a
-		 * dummy call of the IRQ handler when the module is unloaded
-		 * in case CONFIG_DEBUG_SHIRQ is enabled, via free_irq() ->
-		 * __free_irq() -> action->handler().
-		 */
-		ret = request_irq(mapped_virq[i], consum_hdlr, 0, "test", &dummydev[i]);
-		if (ret < 0) {
-			pr_err("request_irq(%d) failed\n", mapped_virq[i]);
-			irq_dispose_mapping(mapped_virq[i]);
-			goto out_dispose_and_free;
-		}
-
-		pr_info("registered consumer virq %d\n", mapped_virq[i]);
-	}
+	fwnode_map_set(ROOT_FWNODE_NAME, fwnode);
 
 	return 0;
-
-out_dispose_and_free:
-	/*
-	 * The IRQ mapping must be removed explicitly. This is NOT done by
-	 * irq_domain_remove() automatically and that's documented in the
-	 * function comment block.
-	 */
-	for (j = 0; j < i; j++) {
-		irq_dispose_mapping(mapped_virq[j]);
-		free_irq(mapped_virq[j], &dummydev[j]);
-	}
-out_domain_remove:
-	irq_domain_remove(imux_irqd);
-out_free_imux_fwnode:
-	irq_domain_free_fwnode(imux_fwnode);
-out_remove_imux_mapping:
-	irq_dispose_mapping(imux_parent_irq);
-out_hier_domain_remove:
-	irq_domain_remove(hier_irqd);
-out_free_hier_fwnode:
-	irq_domain_free_fwnode(hier_fwnode);
-out_root_domain_remove:
-	irq_domain_remove(root_irqd);
-out_free_root_fwnode:
-	irq_domain_free_fwnode(root_fwnode);
-	return ret;
-}
-
-static void __exit testirq_exit(void)
-{
-	unsigned int i;
-
-	for (i = 0; i < NUM_MAPPED_IRQS; i++) {
-		free_irq(mapped_virq[i], &dummydev[i]);
-		irq_dispose_mapping(mapped_virq[i]);
-	}
-	irq_domain_remove(imux_irqd);
-	irq_domain_free_fwnode(imux_fwnode);
-	irq_dispose_mapping(imux_parent_irq);
-	irq_domain_remove(hier_irqd);
-	irq_domain_free_fwnode(hier_fwnode);
-	irq_domain_remove(root_irqd);
-	irq_domain_free_fwnode(root_fwnode);
 }
 
 module_param_cb(trigger, &trigger_ops, NULL, 0220);
 MODULE_PARM_DESC(trigger, "Manually trigger the corresponding virq");
 
 module_init(testirq_init);
-module_exit(testirq_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Radu Rendec <radu@rendec.net>");
