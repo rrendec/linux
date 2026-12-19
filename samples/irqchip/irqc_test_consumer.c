@@ -13,8 +13,16 @@
 #define MODULE_NAME __stringify(KBUILD_MODNAME)
 
 struct consumer_priv_data {
-	int mapped_virq[NUM_MAPPED_IRQS];
+	int mapped_virq[NUM_TOTAL_IRQS_HIER + NUM_TOTAL_IRQS_IMUX];
 };
+
+static unsigned int num_irqs_hier = NUM_MAPPED_IRQS_HIER;
+module_param(num_irqs_hier, uint, 0444);
+MODULE_PARM_DESC(num_irqs_hier, "Number of IRQs to map in the 'hier' domain");
+
+static unsigned int num_irqs_imux = NUM_MAPPED_IRQS_IMUX;
+module_param(num_irqs_imux, uint, 0444);
+MODULE_PARM_DESC(num_irqs_imux, "Number of IRQs to map in the 'imux' domain");
 
 static irqreturn_t consumer_irq_hdlr(int irq, void *data)
 {
@@ -31,6 +39,9 @@ static int consumer_probe(struct platform_device *pdev)
 	struct irq_fwspec fwspec = {.param_count = 1};
 	unsigned int i, j;
 	int ret;
+
+	if (num_irqs_hier > NUM_TOTAL_IRQS_HIER || num_irqs_imux > NUM_TOTAL_IRQS_IMUX)
+		return -ERANGE;
 
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
@@ -50,15 +61,15 @@ static int consumer_probe(struct platform_device *pdev)
 	 * device tree, and the consumer can call irq_create_of_mapping().
 	 * Internally, this still ends up calling irq_create_fwspec_mapping().
 	 */
-	for (i = 0; i < NUM_MAPPED_IRQS; i++) {
-		if (i < NUM_MAPPED_IRQS_HIER) {
+	for (i = 0; i < num_irqs_hier + num_irqs_imux; i++) {
+		if (i < num_irqs_hier) {
 			/* map this IRQ to the "hier" chip */
 			fwspec.fwnode = fwnode_map_get(HIER_FWNODE_NAME);
 			fwspec.param[0] = i; // HW IRQ# at the leaf level
 		} else {
 			/* map this IRQ to the "imux" chip */
 			fwspec.fwnode = fwnode_map_get(IMUX_FWNODE_NAME);
-			fwspec.param[0] = i - NUM_MAPPED_IRQS_HIER;
+			fwspec.param[0] = i - num_irqs_hier;
 		};
 
 		if (!fwspec.fwnode)
@@ -113,7 +124,7 @@ static void consumer_remove(struct platform_device *pdev)
 	struct consumer_priv_data *priv = platform_get_drvdata(pdev);
 	unsigned int i;
 
-	for (i = 0; i < NUM_MAPPED_IRQS; i++) {
+	for (i = 0; i < num_irqs_hier + num_irqs_imux; i++) {
 		free_irq(priv->mapped_virq[i], priv);
 		irq_dispose_mapping(priv->mapped_virq[i]);
 	}

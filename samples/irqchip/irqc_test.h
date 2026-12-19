@@ -12,9 +12,6 @@
 #define NUM_MAPPED_IRQS_IMUX	2
 #define NUM_TOTAL_IRQS_IMUX	8
 
-/* Total number of mapped IRQs */
-#define NUM_MAPPED_IRQS (NUM_MAPPED_IRQS_HIER + NUM_MAPPED_IRQS_IMUX)
-
 #define ROOT_FWNODE_NAME "testirq-root"
 #define HIER_FWNODE_NAME "testirq-hier"
 #define IMUX_FWNODE_NAME "testirq-imux"
