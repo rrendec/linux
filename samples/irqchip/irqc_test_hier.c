@@ -22,6 +22,10 @@ static const struct irq_chip hier_chip = {
 	.irq_set_affinity = irq_chip_set_affinity_parent,
 };
 
+static char *parent_fwnode_name = ROOT_FWNODE_NAME;
+module_param(parent_fwnode_name, charp, 0444);
+MODULE_PARM_DESC(parent_fwnode_name, "Name of the parent domain fwnode");
+
 /*
  * For a GPIO IRQ chip, this is gpiochip_hierarchy_irq_domain_alloc(), and the
  * ops pointer is set in gpiochip_hierarchy_setup_domain_ops(), called from
@@ -93,11 +97,18 @@ static const struct irq_domain_ops hier_ops = {
 
 static int hier_probe(struct platform_device *pdev)
 {
-	struct fwnode_handle *root_fwnode = fwnode_map_get(ROOT_FWNODE_NAME);
-	struct irq_domain *root_domain = irq_find_matching_fwnode(root_fwnode, DOMAIN_BUS_ANY);
-	struct fwnode_handle *hier_fwnode = irq_domain_alloc_named_fwnode(HIER_FWNODE_NAME);
-	struct irq_domain *hier_domain;
+	struct fwnode_handle *parent_fwnode, *hier_fwnode;
+	struct irq_domain *parent_domain, *hier_domain;
 
+	parent_fwnode = fwnode_map_get(parent_fwnode_name);
+	if (!parent_fwnode)
+		return -EPROBE_DEFER;
+
+	parent_domain = irq_find_matching_fwnode(parent_fwnode, DOMAIN_BUS_ANY);
+	if (!parent_domain)
+		return -EPROBE_DEFER;
+
+	hier_fwnode = irq_domain_alloc_named_fwnode(HIER_FWNODE_NAME);
 	if (!hier_fwnode) {
 		dev_err(&pdev->dev, "irq_domain_alloc_named_fwnode() failed\n");
 		return -EINVAL;
@@ -112,7 +123,7 @@ static int hier_probe(struct platform_device *pdev)
 	 * gpiochip_hierarchy_add_domain	drivers/gpio/gpiolib.c
 	 * irq_domain_create_hierarchy		kernel/irq/irqdomain.c
 	 */
-	hier_domain = irq_domain_create_hierarchy(root_domain, 0, NUM_TOTAL_IRQS_HIER,
+	hier_domain = irq_domain_create_hierarchy(parent_domain, 0, NUM_TOTAL_IRQS_HIER,
 						  hier_fwnode, &hier_ops, NULL);
 	if (!hier_domain) {
 		dev_err(&pdev->dev, "irq_domain_create_hierarchy() failed\n");
