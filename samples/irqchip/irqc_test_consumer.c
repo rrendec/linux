@@ -28,8 +28,8 @@ static irqreturn_t consumer_irq_hdlr(int irq, void *data)
 {
 	struct irq_data *d = irq_get_irq_data(irq);
 
-	pr_info("consumer IRQ handler: virq %u (hwirq %lu on chip %s)\n",
-		d->irq, d->hwirq, d->chip->name);
+	pr_info("consumer IRQ handler: virq %u (hwirq %lu on chip %s) on cpu %u\n",
+		d->irq, d->hwirq, d->chip->name, smp_processor_id());
 	return IRQ_HANDLED;
 }
 
