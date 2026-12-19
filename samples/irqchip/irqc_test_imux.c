@@ -18,6 +18,10 @@ struct imux_priv_data {
 	unsigned long pending_hwirq;
 };
 
+static bool hierarchy;
+module_param(hierarchy, bool, 0444);
+MODULE_PARM_DESC(hierarchy, "Enable domain hierarchy mode");
+
 static void imux_mask(struct irq_data *data)
 {
 	pr_info("%s virq=%u hwirq=%lu\n", __func__, data->irq, data->hwirq);
@@ -62,9 +66,38 @@ static int imux_map(struct irq_domain *irqd, unsigned int virq, irq_hw_number_t 
 	return 0;
 }
 
-static const struct irq_domain_ops imux_ops = {
+static const struct irq_domain_ops imux_ops_legacy = {
 	.map = imux_map,
 	.xlate = irq_domain_xlate_onecell,
+};
+
+static int imux_alloc(struct irq_domain *irqd, unsigned int virq,
+		      unsigned int nr_irqs, void *data)
+{
+	struct irq_fwspec *fwspec = data;
+	irq_hw_number_t hwirq;
+	unsigned int type;
+	int ret, i;
+
+	pr_info("[%s] irq = %u, nr_irqs = %u\n", irqd->name, virq, nr_irqs);
+
+	ret = irq_domain_translate_onecell(irqd, fwspec, &hwirq, &type);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < nr_irqs; i++) {
+		pr_info("\tvirq = %u, hwirq = %lu\n", virq + i, hwirq + i);
+		irq_domain_set_info(irqd, virq, hwirq, &imux_chip, irqd->host_data,
+				    handle_level_irq, NULL, NULL);
+	}
+
+	return 0;
+}
+
+static const struct irq_domain_ops imux_ops_hierarchy = {
+	.alloc = imux_alloc,
+	.free = irq_domain_free_irqs_common,
+	.translate = irq_domain_translate_onecell,
 };
 
 static irqreturn_t imux_irq_hdlr(int irq, void *data)
@@ -111,6 +144,7 @@ static void trigger_notify_cb(unsigned int *virq)
 
 static int imux_probe(struct platform_device *pdev)
 {
+	const struct irq_domain_ops *ops = hierarchy ? &imux_ops_hierarchy : &imux_ops_legacy;
 	struct irq_fwspec fwspec = {.param_count = 1};
 	struct imux_priv_data *priv;
 	struct fwnode_handle *imux_fwnode;
@@ -140,7 +174,7 @@ static int imux_probe(struct platform_device *pdev)
 		goto out_dispose_mapping;
 	}
 
-	priv->domain = irq_domain_create_linear(imux_fwnode, NUM_TOTAL_IRQS_IMUX, &imux_ops, NULL);
+	priv->domain = irq_domain_create_linear(imux_fwnode, NUM_TOTAL_IRQS_IMUX, ops, NULL);
 	if (!priv->domain) {
 		dev_err(&pdev->dev, "irq_domain_create_hierarchy() failed\n");
 		goto out_free_fwnode;
@@ -156,7 +190,7 @@ static int imux_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, priv);
 	fwnode_map_set(IMUX_FWNODE_NAME, imux_fwnode);
-	dev_info(&pdev->dev, "successfully probed\n");
+	dev_info(&pdev->dev, "successfully probed (%s)\n", hierarchy ? "hierarchy" : "legacy");
 
 	return 0;
 
