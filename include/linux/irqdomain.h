@@ -144,6 +144,7 @@ struct irq_domain_chip_generic;
  *		structure from being freed.
  *
  * Optional elements:
+ * @owner:	The kernel module that owns the interrupt domain.
  * @fwnode:	Pointer to firmware node associated with the irq_domain. Pretty easy
  *		to swap it for the of_node via the irq_domain_get_of_node accessor
  * @bus_token:	@fwnode's device_node might be used for several irq domains. But
@@ -180,6 +181,7 @@ struct irq_domain {
 	refcount_t			refcount;
 
 	/* Optional data */
+	struct module			*owner;
 	struct fwnode_handle		*fwnode;
 	enum irq_domain_bus_token	bus_token;
 	struct irq_domain_chip_generic	*gc;
@@ -330,6 +332,7 @@ struct irq_domain_chip_generic_info;
  * @ops:		Domain operation callbacks
  * @host_data:		Controller private data pointer
  * @dev:		Device which creates the domain
+ * @owner:		The kernel module that owns the interrupt domain
  * @dgc_info:		Geneneric chip information structure pointer used to
  *			create generic chips for the domain if not NULL.
  * @init:		Function called when the domain is created.
@@ -350,6 +353,7 @@ struct irq_domain_info {
 	const struct irq_domain_ops		*ops;
 	void					*host_data;
 	struct device				*dev;
+	struct module				*owner;
 #ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
 	/**
 	 * @parent: Pointer to the parent irq domain used in a hierarchy domain
@@ -466,6 +470,7 @@ static inline struct irq_domain *irq_domain_create_nomap(struct fwnode_handle *f
 		.direct_max	= max_irq,
 		.ops		= ops,
 		.host_data	= host_data,
+		.owner		= THIS_MODULE,
 	};
 	struct irq_domain *d = irq_domain_instantiate(&info);
 
@@ -495,6 +500,7 @@ static inline struct irq_domain *irq_domain_create_linear(struct fwnode_handle *
 		.hwirq_max	= size,
 		.ops		= ops,
 		.host_data	= host_data,
+		.owner		= THIS_MODULE,
 	};
 	struct irq_domain *d = irq_domain_instantiate(&info);
 
@@ -510,6 +516,7 @@ static inline struct irq_domain *irq_domain_create_tree(struct fwnode_handle *fw
 		.hwirq_max	= ~0,
 		.ops		= ops,
 		.host_data	= host_data,
+		.owner		= THIS_MODULE,
 	};
 	struct irq_domain *d = irq_domain_instantiate(&info);
 
@@ -643,6 +650,7 @@ static inline struct irq_domain *irq_domain_create_hierarchy(struct irq_domain *
 		.host_data	= host_data,
 		.domain_flags	= flags,
 		.parent		= parent,
+		.owner		= THIS_MODULE,
 	};
 	struct irq_domain *d = irq_domain_instantiate(&info);
 

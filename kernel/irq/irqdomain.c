@@ -11,6 +11,7 @@
 #include <linux/irqdomain.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/cleanup.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -327,11 +328,39 @@ static void irq_domain_instantiate_descs(const struct irq_domain_info *info)
 	}
 }
 
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+static bool domain_module_get(struct irq_domain *domain)
+{
+	struct irq_domain *entry;
+
+	if (!domain->owner)
+		return true;
+
+	/*
+	 * The *domain structure itself is protected by its refcount (assuming
+	 * the pointer was obtained by one of the newer helpers that increment
+	 * it); but the backing module could have gone away since the pointer
+	 * was obtained. Check if the domain is still on the global domain list.
+	 * That indicates the module is still there, because irq_domain_remove()
+	 * removes it *before* the module goes away. Try to pin the module while
+	 * still holding the mutex to avoid a race where irq_domain_remove()
+	 * goes through and the backing module goes away before domain->owner is
+	 * dereferenced below via try_module_get().
+	 */
+	guard(mutex)(&irq_domain_mutex);
+	list_for_each_entry(entry, &irq_domain_list, link)
+		if (entry == domain)
+			return try_module_get(domain->owner);
+
+	return false;
+}
+#endif
+
 static struct irq_domain *__irq_domain_instantiate(const struct irq_domain_info *info,
 						   bool cond_alloc_descs, bool force_associate)
 {
 	struct irq_domain *domain;
-	int err;
+	int err = -ENOENT;
 
 	domain = __irq_domain_create(info);
 	if (IS_ERR(domain))
@@ -340,18 +369,21 @@ static struct irq_domain *__irq_domain_instantiate(const struct irq_domain_info 
 	domain->flags |= info->domain_flags;
 	domain->exit = info->exit;
 	domain->dev = info->dev;
+	domain->owner = info->owner;
 
 #ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
 	if (info->parent) {
 		domain->root = info->parent->root;
 		domain->parent = info->parent;
+		if (!domain_module_get(domain->parent))
+			goto err_domain_free;
 	}
 #endif
 
 	if (info->dgc_info) {
 		err = irq_domain_alloc_generic_chips(domain, info->dgc_info);
 		if (err)
-			goto err_domain_free;
+			goto err_domain_drop_parent_ref;
 		domain->flags |= IRQ_DOMAIN_FLAG_DESTROY_GC;
 	}
 
@@ -381,7 +413,12 @@ static struct irq_domain *__irq_domain_instantiate(const struct irq_domain_info 
 err_domain_gc_remove:
 	if (info->dgc_info)
 		irq_domain_remove_generic_chips(domain);
+err_domain_drop_parent_ref:
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+	if (domain->parent && domain->parent->owner)
+		module_put(domain->parent->owner);
 err_domain_free:
+#endif
 	irq_domain_put(domain);
 	return ERR_PTR(err);
 }
@@ -428,6 +465,11 @@ void irq_domain_remove(struct irq_domain *domain)
 
 	if (domain->flags & IRQ_DOMAIN_FLAG_DESTROY_GC)
 		irq_domain_remove_generic_chips(domain);
+
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+	if (domain->parent && domain->parent->owner)
+		module_put(domain->parent->owner);
+#endif
 
 	pr_debug("Removed domain %s\n", domain->name);
 	irq_domain_put(domain);
