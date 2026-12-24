@@ -284,6 +284,7 @@ static struct irq_domain *__irq_domain_create(const struct irq_domain_info *info
 	domain->root = domain;
 
 	irq_domain_check_hierarchy(domain);
+	refcount_set(&domain->refcount, 1);
 
 	return domain;
 }
@@ -306,6 +307,13 @@ static void irq_domain_free(struct irq_domain *domain)
 		kfree(domain->name);
 	kfree(domain);
 }
+
+void irq_domain_put(struct irq_domain *domain)
+{
+	if (refcount_dec_and_test(&domain->refcount))
+		irq_domain_free(domain);
+}
+EXPORT_SYMBOL_GPL(irq_domain_put);
 
 static void irq_domain_instantiate_descs(const struct irq_domain_info *info)
 {
@@ -374,7 +382,7 @@ err_domain_gc_remove:
 	if (info->dgc_info)
 		irq_domain_remove_generic_chips(domain);
 err_domain_free:
-	irq_domain_free(domain);
+	irq_domain_put(domain);
 	return ERR_PTR(err);
 }
 
@@ -422,7 +430,7 @@ void irq_domain_remove(struct irq_domain *domain)
 		irq_domain_remove_generic_chips(domain);
 
 	pr_debug("Removed domain %s\n", domain->name);
-	irq_domain_free(domain);
+	irq_domain_put(domain);
 }
 EXPORT_SYMBOL_GPL(irq_domain_remove);
 
@@ -523,8 +531,8 @@ EXPORT_SYMBOL_GPL(irq_domain_create_legacy);
  * @fwspec: FW specifier for an interrupt
  * @bus_token: domain-specific data
  */
-struct irq_domain *irq_find_matching_fwspec(struct irq_fwspec *fwspec,
-					    enum irq_domain_bus_token bus_token)
+struct irq_domain *__irq_find_matching_fwspec(struct irq_fwspec *fwspec,
+					      enum irq_domain_bus_token bus_token, bool take)
 {
 	struct irq_domain *h, *found = NULL;
 	struct fwnode_handle *fwnode = fwspec->fwnode;
@@ -552,6 +560,8 @@ struct irq_domain *irq_find_matching_fwspec(struct irq_fwspec *fwspec,
 			       (h->bus_token == bus_token)));
 
 		if (rc) {
+			if (take)
+				refcount_inc(&h->refcount);
 			found = h;
 			break;
 		}
@@ -559,7 +569,7 @@ struct irq_domain *irq_find_matching_fwspec(struct irq_fwspec *fwspec,
 	mutex_unlock(&irq_domain_mutex);
 	return found;
 }
-EXPORT_SYMBOL_GPL(irq_find_matching_fwspec);
+EXPORT_SYMBOL_GPL(__irq_find_matching_fwspec);
 
 /**
  * irq_set_default_domain() - Set a "default" irq domain

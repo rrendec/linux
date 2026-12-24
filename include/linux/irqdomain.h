@@ -139,6 +139,9 @@ struct irq_domain_chip_generic;
  * @mapcount:	The number of mapped interrupts
  * @mutex:	Domain lock, hierarchical domains use root domain's lock
  * @root:	Pointer to root domain, or containing structure if non-hierarchical
+ * @refcount:	Refcount of the irq_domain structure itself. It does *not* prevent
+ *		the domain from being removed, it just prevents the irq_domain
+ *		structure from being freed.
  *
  * Optional elements:
  * @fwnode:	Pointer to firmware node associated with the irq_domain. Pretty easy
@@ -174,6 +177,7 @@ struct irq_domain {
 	unsigned int			mapcount;
 	struct mutex			mutex;
 	struct irq_domain		*root;
+	refcount_t			refcount;
 
 	/* Optional data */
 	struct fwnode_handle		*fwnode;
@@ -367,8 +371,9 @@ struct irq_domain *irq_domain_create_simple(struct fwnode_handle *fwnode, unsign
 struct irq_domain *irq_domain_create_legacy(struct fwnode_handle *fwnode, unsigned int size,
 					    unsigned int first_irq, irq_hw_number_t first_hwirq,
 					    const struct irq_domain_ops *ops, void *host_data);
-struct irq_domain *irq_find_matching_fwspec(struct irq_fwspec *fwspec,
-					    enum irq_domain_bus_token bus_token);
+struct irq_domain *__irq_find_matching_fwspec(struct irq_fwspec *fwspec,
+					      enum irq_domain_bus_token bus_token, bool take);
+void irq_domain_put(struct irq_domain *domain);
 void irq_set_default_domain(struct irq_domain *domain);
 struct irq_domain *irq_get_default_domain(void);
 int irq_domain_alloc_descs(int virq, unsigned int nr_irqs, irq_hw_number_t hwirq, int node,
@@ -382,6 +387,12 @@ static inline bool is_fwnode_irqchip(const struct fwnode_handle *fwnode)
 }
 
 void irq_domain_update_bus_token(struct irq_domain *domain, enum irq_domain_bus_token bus_token);
+
+static inline struct irq_domain *irq_find_matching_fwspec(struct irq_fwspec *fwspec,
+							  enum irq_domain_bus_token bus_token)
+{
+	return __irq_find_matching_fwspec(fwspec, bus_token, false);
+}
 
 static inline struct irq_domain *irq_find_matching_fwnode(struct fwnode_handle *fwnode,
 							  enum irq_domain_bus_token bus_token)
@@ -406,6 +417,39 @@ static inline struct irq_domain *irq_find_host(struct device_node *node)
 	d = irq_find_matching_host(node, DOMAIN_BUS_WIRED);
 	if (!d)
 		d = irq_find_matching_host(node, DOMAIN_BUS_ANY);
+
+	return d;
+}
+
+static inline struct irq_domain *irq_get_matching_fwspec(struct irq_fwspec *fwspec,
+							 enum irq_domain_bus_token bus_token)
+{
+	return __irq_find_matching_fwspec(fwspec, bus_token, true);
+}
+
+static inline struct irq_domain *irq_get_matching_fwnode(struct fwnode_handle *fwnode,
+							 enum irq_domain_bus_token bus_token)
+{
+	struct irq_fwspec fwspec = {
+		.fwnode = fwnode,
+	};
+
+	return irq_get_matching_fwspec(&fwspec, bus_token);
+}
+
+static inline struct irq_domain *irq_get_matching_host(struct device_node *node,
+						       enum irq_domain_bus_token bus_token)
+{
+	return irq_get_matching_fwnode(of_fwnode_handle(node), bus_token);
+}
+
+static inline struct irq_domain *irq_get_host(struct device_node *node)
+{
+	struct irq_domain *d;
+
+	d = irq_get_matching_host(node, DOMAIN_BUS_WIRED);
+	if (!d)
+		d = irq_get_matching_host(node, DOMAIN_BUS_ANY);
 
 	return d;
 }
